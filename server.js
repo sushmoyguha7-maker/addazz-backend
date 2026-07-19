@@ -76,8 +76,45 @@ const RING_TIMEOUT_MS = 45 * 1000; // ৪৫ সেকেন্ড রিং ক
 
 // Missed call হলে FCM push notification পাঠানো + Firestore-এ log রাখার হেল্পার ফাংশন
 async function sendMissedCallNotification(toUserId, fromUserId, fromName) {
+  // Push notification পাঠানোটাই মূল কাজ — এটা আগে করি, যাতে নিচের log-write এ কোনো
+  // সমস্যা (যেমন Firestore rules permission-denied) হলেও notification আটকে না যায়
   try {
-    // Missed call টা Firestore-এ log করে রাখি (call history/badge count এর জন্য কাজে লাগবে)
+    const recipientDoc = await db.collection('users').doc(toUserId).get();
+    if (!recipientDoc.exists) {
+      console.log(`⚠️ Missed call: user ${toUserId} not found in Firestore`);
+    } else {
+      const fcmToken = recipientDoc.data()?.fcmToken;
+      if (!fcmToken) {
+        console.log(`⚠️ Missed call: no FCM token for user ${toUserId}`);
+      } else {
+        const message = {
+          data: {
+            title: `📞 Missed call from ${fromName || fromUserId}`,
+            body: 'Tap to call back',
+            type: 'missed_call',
+            fromUserId: String(fromUserId),
+            fromName: String(fromName || fromUserId)
+          },
+          android: {
+            priority: 'high'
+          },
+          apns: {
+            headers: { 'apns-priority': '10' }
+          },
+          token: fcmToken
+        };
+
+        const response = await messaging.send(message);
+        console.log(`✅ Missed call notification sent to ${toUserId}: ${response}`);
+      }
+    }
+  } catch (error) {
+    console.error('❌ Error sending missed call notification:', error);
+  }
+
+  // Missed call টা Firestore-এ log করে রাখি (call history/badge count এর জন্য) —
+  // এটা আলাদা try/catch এ, যাতে এই write fail করলেও উপরের notification প্রভাবিত না হয়
+  try {
     await db.collection('calls').add({
       fromUserId,
       toUserId,
@@ -85,36 +122,8 @@ async function sendMissedCallNotification(toUserId, fromUserId, fromName) {
       status: 'missed',
       timestamp: new Date()
     });
-
-    const recipientDoc = await db.collection('users').doc(toUserId).get();
-    if (!recipientDoc.exists) {
-      console.log(`⚠️ Missed call: user ${toUserId} not found in Firestore`);
-      return;
-    }
-
-    const fcmToken = recipientDoc.data()?.fcmToken;
-    if (!fcmToken) {
-      console.log(`⚠️ Missed call: no FCM token for user ${toUserId}`);
-      return;
-    }
-
-    const message = {
-      notification: {
-        title: `📞 Missed call from ${fromName || fromUserId}`,
-        body: 'Tap to call back'
-      },
-      data: {
-        type: 'missed_call',
-        fromUserId: String(fromUserId),
-        fromName: String(fromName || fromUserId)
-      },
-      token: fcmToken
-    };
-
-    const response = await messaging.send(message);
-    console.log(`✅ Missed call notification sent to ${toUserId}: ${response}`);
   } catch (error) {
-    console.error('❌ Error sending missed call notification:', error);
+    console.error('❌ Error logging missed call (notification already attempted above):', error);
   }
 }
 
@@ -303,14 +312,15 @@ app.post('/api/sendMessage', async (req, res) => {
 
     // Step 4: Push Notification পাঠান
     const notificationPayload = {
-      notification: {
-        title: senderName,
-        body: messageText.substring(0, 100) // প্রথম ১০০ ক্যারেক্টার
-      },
       data: {
+        title: senderName,
+        body: messageText.substring(0, 100), // প্রথম ১০০ ক্যারেক্টার
         fromUserId: fromUserId,
         messageId: messageRef.id,
         senderName: senderName
+      },
+      android: {
+        priority: 'high'
       },
       token: fcmToken
     };
@@ -409,12 +419,13 @@ app.post('/api/testNotification', async (req, res) => {
 
     // Test notification পাঠান
     const message = {
-      notification: {
-        title: '🧪 Test Notification',
-        body: 'FCM সফলভাবে কাজ করছে!'
-      },
       data: {
+        title: '🧪 Test Notification',
+        body: 'FCM সফলভাবে কাজ করছে!',
         messageType: 'test'
+      },
+      android: {
+        priority: 'high'
       },
       token: fcmToken
     };
