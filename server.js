@@ -1,10 +1,11 @@
+
 // ============================================
 // Backend API - Node.js + Express + Firebase
-// FCM Notification with Firestore + Video Call Signaling
+// FCM Notification with Firestore
 // ============================================
 
 // Step 1: Install Dependencies
-// npm install express firebase-admin cors dotenv socket.io
+// npm install express firebase-admin cors dotenv
 
 // ============================================
 // .env File (আপনার credentials এখানে রাখুন)
@@ -38,65 +39,6 @@ app.use(cors());
 app.use(express.json());
 
 // ============================================
-// Video Call Signaling (WebRTC 1:1)
-// ============================================
-const onlineUsers = {};
-
-io.on('connection', (socket) => {
-  console.log(`🔌 Socket connected: ${socket.id}`);
-
-  socket.on('register', (userId) => {
-    onlineUsers[userId] = socket.id;
-    socket.userId = userId;
-    console.log(`✅ User registered for calls: ${userId}`);
-  });
-
-  socket.on('call-user', ({ toUserId, fromUserId, offer, fromName }) => {
-    const targetSocketId = onlineUsers[toUserId];
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('incoming-call', { fromUserId, offer, fromName });
-    } else {
-      socket.emit('call-failed', { reason: 'User is offline' });
-    }
-  });
-
-  socket.on('answer-call', ({ toUserId, answer }) => {
-    const targetSocketId = onlineUsers[toUserId];
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('call-answered', { answer });
-    }
-  });
-
-  socket.on('ice-candidate', ({ toUserId, candidate }) => {
-    const targetSocketId = onlineUsers[toUserId];
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('ice-candidate', { candidate });
-    }
-  });
-
-  socket.on('end-call', ({ toUserId }) => {
-    const targetSocketId = onlineUsers[toUserId];
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('call-ended');
-    }
-  });
-
-  socket.on('reject-call', ({ toUserId }) => {
-    const targetSocketId = onlineUsers[toUserId];
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('call-rejected');
-    }
-  });
-
-  socket.on('disconnect', () => {
-    if (socket.userId) {
-      delete onlineUsers[socket.userId];
-      console.log(`🔌 User disconnected: ${socket.userId}`);
-    }
-  });
-});
-
-// ============================================
 // Firebase Admin SDK Initialize করুন
 // ============================================
 
@@ -122,6 +64,150 @@ const db = admin.firestore();
 const messaging = admin.messaging();
 
 // ============================================
+// Video Call Signaling (WebRTC 1:1)
+// ============================================
+// userId -> socket.id ম্যাপিং, কাকে কল করতে হবে সেটা খুঁজে বের করার জন্য
+const onlineUsers = {};
+
+// toUserId -> { timeoutHandle, fromUserId, fromName } — যেসব কল রিং হচ্ছে কিন্তু এখনো answer হয়নি
+const pendingCalls = {};
+
+const RING_TIMEOUT_MS = 45 * 1000; // ৪৫ সেকেন্ড রিং করার পরও answer না হলে missed call ধরা হবে
+
+// Missed call হলে FCM push notification পাঠানো + Firestore-এ log রাখার হেল্পার ফাংশন
+async function sendMissedCallNotification(toUserId, fromUserId, fromName) {
+  try {
+    // Missed call টা Firestore-এ log করে রাখি (call history/badge count এর জন্য কাজে লাগবে)
+    await db.collection('calls').add({
+      fromUserId,
+      toUserId,
+      fromName: fromName || fromUserId,
+      status: 'missed',
+      timestamp: new Date()
+    });
+
+    const recipientDoc = await db.collection('users').doc(toUserId).get();
+    if (!recipientDoc.exists) {
+      console.log(`⚠️ Missed call: user ${toUserId} not found in Firestore`);
+      return;
+    }
+
+    const fcmToken = recipientDoc.data()?.fcmToken;
+    if (!fcmToken) {
+      console.log(`⚠️ Missed call: no FCM token for user ${toUserId}`);
+      return;
+    }
+
+    const message = {
+      notification: {
+        title: `📞 Missed call from ${fromName || fromUserId}`,
+        body: 'Tap to call back'
+      },
+      data: {
+        type: 'missed_call',
+        fromUserId: String(fromUserId),
+        fromName: String(fromName || fromUserId)
+      },
+      token: fcmToken
+    };
+
+    const response = await messaging.send(message);
+    console.log(`✅ Missed call notification sent to ${toUserId}: ${response}`);
+  } catch (error) {
+    console.error('❌ Error sending missed call notification:', error);
+  }
+}
+
+function clearPendingCall(toUserId) {
+  if (pendingCalls[toUserId]) {
+    clearTimeout(pendingCalls[toUserId].timeoutHandle);
+    delete pendingCalls[toUserId];
+  }
+}
+
+io.on('connection', (socket) => {
+  console.log(`🔌 Socket connected: ${socket.id}`);
+
+  // ইউজার অনলাইন হলে নিজের userId রেজিস্টার করবে
+  socket.on('register', (userId) => {
+    onlineUsers[userId] = socket.id;
+    socket.userId = userId;
+    console.log(`✅ User registered for calls: ${userId}`);
+  });
+
+  // Caller একটা কল শুরু করলে (offer পাঠাবে)
+  socket.on('call-user', ({ toUserId, fromUserId, offer, fromName }) => {
+    const targetSocketId = onlineUsers[toUserId];
+
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('incoming-call', { fromUserId, offer, fromName });
+
+      // রিং টাইমার সেট করি — এই সময়ের মধ্যে answer/reject না হলে missed call হিসেবে গণ্য হবে
+      clearPendingCall(toUserId);
+      pendingCalls[toUserId] = {
+        fromUserId,
+        fromName,
+        timeoutHandle: setTimeout(() => {
+          delete pendingCalls[toUserId];
+          io.to(socket.id).emit('call-timeout'); // caller-কে জানাই যে রিসিভার ধরেনি
+          sendMissedCallNotification(toUserId, fromUserId, fromName);
+        }, RING_TIMEOUT_MS)
+      };
+    } else {
+      // ইউজার অফলাইন — সাথে সাথে missed call push notification পাঠাই
+      socket.emit('call-failed', { reason: 'User is offline' });
+      sendMissedCallNotification(toUserId, fromUserId, fromName);
+    }
+  });
+
+  // Receiver কল রিসিভ করলে (answer পাঠাবে)
+  socket.on('answer-call', ({ toUserId, answer }) => {
+    clearPendingCall(toUserId); // answer হয়ে গেছে, তাই আর missed call টাইমার লাগবে না
+    const targetSocketId = onlineUsers[toUserId];
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('call-answered', { answer });
+    }
+  });
+
+  // ICE candidates আদান-প্রদান (নেটওয়ার্ক কানেকশনের জন্য প্রয়োজনীয়)
+  socket.on('ice-candidate', ({ toUserId, candidate }) => {
+    const targetSocketId = onlineUsers[toUserId];
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('ice-candidate', { candidate });
+    }
+  });
+
+  // কল কেটে দিলে বা বাতিল করলে (caller নিজেই কেটে দিলে সেটাও missed call)
+  socket.on('end-call', ({ toUserId }) => {
+    if (pendingCalls[toUserId]) {
+      const { fromUserId, fromName } = pendingCalls[toUserId];
+      clearPendingCall(toUserId);
+      sendMissedCallNotification(toUserId, fromUserId, fromName);
+    }
+    const targetSocketId = onlineUsers[toUserId];
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('call-ended');
+    }
+  });
+
+  // রিসিভার কল reject করলে — এটা missed call না, তাই push notification পাঠানো হয় না
+  socket.on('reject-call', ({ toUserId }) => {
+    clearPendingCall(toUserId);
+    const targetSocketId = onlineUsers[toUserId];
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('call-rejected');
+    }
+  });
+
+  socket.on('disconnect', () => {
+    if (socket.userId) {
+      delete onlineUsers[socket.userId];
+      console.log(`🔌 User disconnected: ${socket.userId}`);
+    }
+  });
+});
+
+// ============================================
 // API 1: FCM Token Save করা
 // ============================================
 
@@ -136,6 +222,7 @@ app.post('/api/saveFCMToken', async (req, res) => {
       });
     }
 
+    // Firestore এ users collection এ token save করুন
     await db.collection('users').doc(userId).update({
       fcmToken: fcmToken,
       lastTokenUpdate: new Date(),
@@ -174,6 +261,7 @@ app.post('/api/sendMessage', async (req, res) => {
       });
     }
 
+    // Step 1: Message Firestore এ save করুন
     const messageData = {
       fromUserId: fromUserId,
       toUserId: toUserId,
@@ -185,6 +273,7 @@ app.post('/api/sendMessage', async (req, res) => {
     const messageRef = await db.collection('messages').add(messageData);
     console.log(`✅ Message saved with ID: ${messageRef.id}`);
 
+    // Step 2: Receiver এর FCM token পান
     const recipientDoc = await db.collection('users').doc(toUserId).get();
 
     if (!recipientDoc.exists) {
@@ -208,13 +297,15 @@ app.post('/api/sendMessage', async (req, res) => {
       });
     }
 
+    // Step 3: Sender info পান (নাম দেখানোর জন্য)
     const senderDoc = await db.collection('users').doc(fromUserId).get();
     const senderName = senderDoc?.data()?.name || fromUserId;
 
+    // Step 4: Push Notification পাঠান
     const notificationPayload = {
       notification: {
         title: senderName,
-        body: messageText.substring(0, 100)
+        body: messageText.substring(0, 100) // প্রথম ১০০ ক্যারেক্টার
       },
       data: {
         fromUserId: fromUserId,
@@ -297,6 +388,7 @@ app.post('/api/testNotification', async (req, res) => {
       });
     }
 
+    // User থেকে FCM token পান
     const userDoc = await db.collection('users').doc(toUserId).get();
     
     if (!userDoc.exists) {
@@ -315,6 +407,7 @@ app.post('/api/testNotification', async (req, res) => {
       });
     }
 
+    // Test notification পাঠান
     const message = {
       notification: {
         title: '🧪 Test Notification',
@@ -351,6 +444,7 @@ app.get('/api/getMessages/:userId/:otherUserId', async (req, res) => {
   try {
     const { userId, otherUserId } = req.params;
 
+    // Messages query করুন
     const messagesRef = db.collection('messages')
       .where('fromUserId', 'in', [userId, otherUserId])
       .orderBy('timestamp', 'desc')
@@ -377,6 +471,42 @@ app.get('/api/getMessages/:userId/:otherUserId', async (req, res) => {
     return res.status(500).json({ 
       success: false, 
       error: error.message 
+    });
+  }
+});
+
+// ============================================
+// API 6: Missed Call History পাওয়া
+// ============================================
+
+app.get('/api/getMissedCalls/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    const callsRef = db.collection('calls')
+      .where('toUserId', '==', userId)
+      .where('status', '==', 'missed')
+      .orderBy('timestamp', 'desc')
+      .limit(50);
+
+    const snapshot = await callsRef.get();
+    const calls = [];
+
+    snapshot.forEach(doc => {
+      calls.push({ id: doc.id, ...doc.data() });
+    });
+
+    return res.json({
+      success: true,
+      calls: calls,
+      count: calls.length
+    });
+
+  } catch (error) {
+    console.error('❌ Error fetching missed calls:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.message
     });
   }
 });
